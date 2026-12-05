@@ -603,7 +603,11 @@ def sec_activity(d, x, y, w, css=None):
         else:
             out.append(vbar(xc, 6, base - max(3, round(ch * v / mx)), base, INK if i == peak else BAR, kid("ab") + i, "bar", "", f"animation-delay:{i * 0.08:.2f}s"))
     if peak is not None:
-        out.append(text(x + peak * pitch + pitch / 2, base - max(3, round(ch * vals[peak] / mx)) - 8, str(vals[peak]), 16, INK, "middle"))
+        px, py = x + peak * pitch + pitch / 2, base - max(3, round(ch * vals[peak] / mx)) - 8
+        if px > x + w - 150 and py < y + 60:   # under the "total" figure: label the bar from its left side instead
+            out.append(text(round(px - 7, 1), py + 16, str(vals[peak]), 16, INK, "end", extra=' class="apeak"'))
+        else:
+            out.append(text(px, py, str(vals[peak]), 16, INK, "middle", extra=' class="apeak"'))
     pts = " ".join(f"{x + i * pitch + pitch / 2:.1f},{base - ch * m / mx:.1f}" for i, m in enumerate(ma))
     out.append(f'<polyline points="{pts}" fill="none" stroke="{INK}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>')
     mean = sum(vals) / len(vals)

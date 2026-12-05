@@ -290,6 +290,12 @@ with tempfile.TemporaryDirectory() as tmp:
     mean = sum(d["last31"]) / 31
     assert abs(float(line.get("data-avg")) - mean) < 1e-3 and f"avg {b.fmt_mean(mean)}" in [t.text for t in root.iter(NS + "text")]
     assert b.fmt_mean(7.456) == "7.5" and b.fmt_mean(14.4) == "14"
+    # activity peak on the last day sits under "total": its label moves to the bar's left and clears the total figure
+    d = data({day(i): (7 if i == 0 else 1) for i in range(31)}, {"Python": 1}, tmp)
+    root = ET.fromstring(b.build(d))
+    lab = next(t for t in root.iter(NS + "text") if t.get("class") == "apeak")
+    tot = next(t for t in root.iter(NS + "text") if (t.find(NS + "tspan") is not None and (t.find(NS + "tspan").text or "").startswith("total")))
+    assert lab.get("text-anchor") == "end" and float(lab.get("y")) > float(tot.get("y")) + 4
     # every progress bar fill is the card's red; tracks stay dark grey
     root = ET.fromstring(b.build(d))
     assert all(e.get("fill") == b.EMBER for e in fills(root)) and all(e.get("fill") == b.TRACK for e in root.iter() if e.get("class") == "trk")
