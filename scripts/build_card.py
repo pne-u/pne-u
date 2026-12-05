@@ -428,7 +428,9 @@ def sec_daily(d, x, y, w, css=None):
     out = [title(x, y + 16, "Daily tokens, 14 days")]
     for k in range(int(top // step) + 1):   # tick label centred on its gridline; gridlines solid, 1px, 15%: unlike the dashed average
         yt = base - HM * k * step / top
-        out.append(text(x + Y_MARGIN - 4, round(yt + 5.5, 1), y_tick(k * step), 16, "#CFCFCF", "end", extra=f' class="ytick" data-tick="{k * step}"'))
+        ticks = int(top // step)
+        if HM / ticks >= 18 or k % 2 == 0 or k == ticks:   # labels need 18 px; when ticks are tighter, every other one
+            out.append(text(x + Y_MARGIN - 4, round(yt + 5.5, 1), y_tick(k * step), 16, "#CFCFCF", "end", extra=f' class="ytick" data-tick="{k * step}"'))
         if k:
             out.append(f'<line class="grid" x1="{x0 - 2}" y1="{yt:.2f}" x2="{x0 + aw + 2}" y2="{yt:.2f}" stroke="#FFFFFF" stroke-width="1" opacity="0.15" data-tick="{k * step}"/>')
     out.append(wavy_line(x0 - 2, x0 + aw + 2, base, kid("dbase")))
@@ -619,6 +621,14 @@ def sec_streak(d, x, y, w, css=None):
         out += [num(xx, y + 54, str(v), d["num_streak"], col), text(xx, y + 76, lab, 16, SEC)]
     if d["cur"] >= 3:
         out += [note(x + 66, y + 22, "on a run", 20), arrow(x + 62, y + 26, x + 30, y + 26, kid("run"))]
+    if w >= 300:   # the last 14 days the streak is counted from: filled = real activity, hollow = none (automation excluded)
+        last = d["last31"][-14:]
+        x0, pitch, sz = x + w - 14 * 11.4 + 1.4, 11.4, 10
+        for i, v in enumerate(last):
+            xc = x0 + i * pitch
+            out.append(f'<rect class="sday" x="{xc:.2f}" y="{y + 36}" width="{sz}" height="{sz}" rx="2.5" data-v="{v}" '
+                       + (f'fill="{EMBER if i == 13 and v else INK}"/>' if v else f'fill="none" stroke="{SEC}" stroke-width="1.3"/>'))
+        out.append(text(x + w, y + 76, "last 14 days", 16, SEC, "end"))
     return out, 82
 
 

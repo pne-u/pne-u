@@ -319,6 +319,12 @@ with tempfile.TemporaryDirectory() as tmp:
     left_bottom = max(float(e.get("y")) + float(e.get("height")) for e in panels if float(e.get("x")) < b.W / 2)
     right_bottom = max(float(e.get("y")) + float(e.get("height")) for e in panels if float(e.get("x")) > b.W / 2)
     assert abs(left_bottom - right_bottom) < 0.01                                                                # columns end together
+    # streak strip: 14 days, filled exactly where the (automation-free) count is above zero
+    with tempfile.TemporaryDirectory() as tmp2:
+        dd = data({day(i): (0 if i in (2, 5) else 1) for i in range(20)}, {"Python": 1}, tmp2, {day(5): 0, day(3): 1})
+        cells = [e for e in ET.fromstring(b.build(dd)).iter(NS + "rect") if e.get("class") == "sday"]
+        assert len(cells) == 14 and [int(e.get("data-v")) > 0 for e in cells] == [v > 0 for v in dd["last31"][-14:]]
+        assert [e.get("fill") != "none" for e in cells][-6:] == [False, True, False, False, True, True] and dd["cur"] == 2
     wm = root.find(".//" + NS + "g[@id='wordmark']")
     assert wm is not None and wm.get("aria-label") == "PNEU" and len(list(wm)) == 4
     texts = [t_.text for t_ in root.iter(NS + "text")]
