@@ -1,13 +1,18 @@
 name: Profile card
 
+# Renders the stats card and commits it to the `card` branch, never to main: GitHub only counts default-branch
+# commits as contributions, so this schedule cannot inflate the streak. Token data arrives on `card` from
+# scripts/scan_tokens.py --push (Windows scheduled task); the 3-hourly run picks it up.
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0 3 * * *"
+    - cron: "17 */3 * * *"
   push:
     branches: [main]
     paths:
-      - data/tokens.json
+      - scripts/build_card.py
+      - data/**
+      - .github/workflows/card.yml
 
 permissions:
   contents: write
@@ -22,19 +27,26 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history: build_card.py subtracts the automated commits that landed on main before the move
+      - uses: actions/checkout@v4
+        with:
+          ref: card
+          path: .card
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Render card
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python scripts/build_card.py
-      - name: Commit if changed
+        run: python scripts/build_card.py --data-dir .card/data --out .card/assets/card.svg
+      - name: Commit to the card branch
+        working-directory: .card
         run: |
           git config user.name 'Pneu'
           git config user.email '238723547+pne-u@users.noreply.github.com'
           git add assets/card.svg
           git diff --cached --quiet && { echo "card unchanged"; exit 0; }
           git commit -m "Update profile card"
-          git pull --rebase origin main
-          git push
+          git pull --rebase origin card
+          git push origin HEAD:card

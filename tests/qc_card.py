@@ -1,7 +1,7 @@
 """python tests/qc_card.py [card.svg] : XML, size, forbidden content, font sizes, contrast and hierarchy of the finished SVG.
 Exits 1 if any rule fails. Rules: every font-size >= 16, every text colour >= 7:1 on the card background,
 no scripts, no external references, no '//' labels, no small all-caps labels, no opacity on text,
-bold only in the display font (name and token hero), the token hero is the largest text and no other number
+bold only in the display font (token hero) and the panel titles (class ptitle), the token hero is the largest text and no other number
 exceeds 50% of its size, at most 40 words of text (numbers and the name excluded)."""
 import pathlib, re, sys
 import xml.etree.ElementTree as ET
@@ -45,25 +45,25 @@ def check(path, max_height=MAX_HEIGHT):
 
     meta = []  # (text, size, weight, is display font)
 
-    def walk(el, size, fill, weight="400", fam=""):
+    def walk(el, size, fill, weight="400", fam="", cls=""):
         size, fill = el.get("font-size", size), el.get("fill", fill)
-        weight, fam = el.get("font-weight", weight), el.get("font-family", fam)
+        weight, fam, cls = el.get("font-weight", weight), el.get("font-family", fam), el.get("class", cls)
         if el.tag in (NS + "text", NS + "tspan"):
             if "opacity" in el.attrib or "opacity" in el.get("style", ""):
                 fails.append(f"opacity on text {el.text!r}")
             t = (el.text or "").strip()
             if t:
                 rows.append((t, float(size), fill, contrast(fill, bg)))
-                meta.append((t, float(size), weight, "PneuMono" in fam))
+                meta.append((t, float(size), "400" if cls == "ptitle" else weight, "PneuMono" in fam))
                 if "//" in t:
                     fails.append(f"'//' label: {t!r}")
                 if re.fullmatch(r"[A-Z &]{4,}", t) and float(size) < 40:
                     fails.append(f"small all-caps label: {t!r}")
         for c in el:
-            walk(c, size, fill, weight, fam)
+            walk(c, size, fill, weight, fam, cls)
 
     walk(root, None, None)
-    # hierarchy: bold only in the display font; the largest text is the token hero; other numbers <= 50% of it
+    # hierarchy: bold only in the display font and the panel titles; the largest text is the token hero; other numbers <= 50% of it
     for t, size, weight, is_disp in meta:
         if weight in ("600", "700", "800", "900", "bold") and not is_disp:
             fails.append(f"bold text outside the display font: {t!r}")

@@ -15,11 +15,18 @@ def cal(counts):  # counts: {date: n}
     return [{"weeks": [{"contributionDays": [{"date": k, "contributionCount": v} for k, v in counts.items()]}]}]
 
 
-def data(counts, langs, tmp):
+TOKENS = {"total": 12_762_359_846, "claude": 12_713_967_634, "codex": 48_392_212, "since": "2026-06-26",
+          "models": {"Opus": 4_898_166_284, "Sonnet": 3_914_006_491, "Fable": 3_709_325_114, "Haiku": 192_469_745, "Other": 48_392_212}}
+
+
+def data(counts, langs, tmp, automation=None):
     t = pathlib.Path(tmp)
     (t / "contributions.json").write_text(json.dumps(cal(counts)))
     (t / "languages.json").write_text(json.dumps(langs))
-    return b.gather(str(t), NOW)
+    (t / "tokens.json").write_text(json.dumps(TOKENS))   # token data lives on the `card` branch: tests bring their own
+    auto = t / "automation.json"
+    auto.write_text(json.dumps(automation)) if automation is not None else auto.unlink(missing_ok=True)
+    return b.gather(str(t), NOW, data_dir=str(t))
 
 
 def day(i):
@@ -59,13 +66,15 @@ with tempfile.TemporaryDirectory() as tmp:
     t = pathlib.Path(tmp)
     (t / "contributions.json").write_text(json.dumps(cal({"2026-10-16": 4, "2026-10-15": 2})))
     (t / "languages.json").write_text("{}")
-    g = b.gather(str(t), late)
+    (t / "tokens.json").write_text(json.dumps(TOKENS))
+    (t / "automation.json").unlink(missing_ok=True)
+    g = b.gather(str(t), late, data_dir=str(t))
     assert g["dates"][-1] == datetime.date(2026, 10, 16) and g["last31"][-1] == 4 and g["cur"] == 2
     # zero states: 0 streak, no languages, zero-activity days, no per-model data
     d = data({day(i): 0 for i in range(40)}, {}, tmp)
     d["tokens"] = {"total": 0, "claude": 0, "codex": 0, "since": "2026-06-26", "models": {}}
     svg = verify("zero", d, tmp)
-    assert d["cur"] == 0 and d["best"] == 0 and "No language data" in svg and "of 10B" in svg
+    assert d["cur"] == 0 and d["best"] == 0 and "No language data" in svg and "of 100B" in svg
     # long token number, long name, hostile text, many stack items, a lone active day
     d = data({day(0): 5}, {"Python": 10, "A very long language name": 5}, tmp)
     d["tokens"] = {"total": 12_345_678_901, "claude": 12_345_678_901, "codex": 0, "since": "2026-06-26",
@@ -73,13 +82,26 @@ with tempfile.TemporaryDirectory() as tmp:
     d["prof"] = dict(d["prof"], name="Pneu & <Co> Extraordinarily Long Display Name", tagline='say "hi" & <go>')
     d["tools"] = d["tools"] * 4
     svg = verify("long", d, tmp, max_height=None)  # 48 stack icons make this one legitimately tall
-    assert "12,345,678,901" in svg and "123.5%" in svg
-    # current streak colour: red only while the streak is active
+    assert "12,345,678,901" in svg and "12.3%" in svg
+    # automation filter: the card's own commits never count. A day with only automated commits breaks the streak,
+    # a day with real work on top keeps it; activity bars and the total drop the same commits
+    auto = {day(2): 3, day(1): 2, day(0): 4}
+    d = data({day(3): 5, day(2): 3, day(1): 3, day(0): 6}, {"Python": 1}, tmp, auto)
+    assert (d["cur"], d["best"]) == (2, 2) and d["last31"][-4:] == [5, 0, 1, 2] and d["total"] == 8 and d["automated"] == 9
+    d = data({day(1): 1, day(0): 2}, {"Python": 1}, tmp, {day(1): 3})                  # more automated than counted: floor at 0
+    assert d["last31"][-2:] == [0, 2] and d["cur"] == 1
+    assert b.real_days({"a": 4, "b": 0}, {"a": 1, "c": 9}) == {"a": 3, "b": 0}
+    assert b.AUTOMATED.match("Update profile card") and b.AUTOMATED.match("Update token totals (12,762,359,846)")
+    assert not b.AUTOMATED.match("Update README") and not b.AUTOMATED.match("Card v2: Update profile card layout")
+    # the repo's own history: every counted automated commit carries the profile noreply address
+    hist = b.automation_by_day()
+    assert all(isinstance(v, int) and v > 0 for v in hist.values())
+    # current streak colour: ember only while the streak is active
     d = data({day(1): 2, day(0): 3}, {"Python": 1}, tmp)
     assert d["cur"] == 2
     live = b.build(d)
     d = data({day(0): 0}, {"Python": 1}, tmp)
-    assert d["cur"] == 0 and b.build(d).count("#FF6F61") < live.count("#FF6F61")
+    assert d["cur"] == 0 and b.build(d).count(b.EMBER) < live.count(b.EMBER)
 
 
 # ---- model rows, goal and language bars: fill length is exactly pct/100 of the track
@@ -189,14 +211,14 @@ with tempfile.TemporaryDirectory() as tmp:
             h = max(1.5, b.HM * v / top)
             y = ys(e)
             assert abs(min(y) - (base - h)) < 0.01 and abs(max(y) - base) < 0.01 and abs(float(e.get("data-h")) - h) < 0.01, (name, i)
-            want = b.RED if i == peak else (b.DIM if v < 0.5 * avg else b.INK)
+            want = b.EMBER if i == peak else (b.DIM if v < 0.5 * avg else b.INK)
             assert e.get("fill") == want, (name, i, e.get("fill"), want)
         line = [e for e in root.iter() if e.get("class") == "avg"][0]
         assert abs(float(line.get("data-avg")) - avg) < 0.001
         texts = list(root.iter(NS + "text"))
         if mx:
             assert abs(float(line.get("y1")) - (base - b.HM * avg / top)) < 0.01, name
-            assert sum(1 for e in bars if e.get("fill") == b.RED) == 1, name
+            assert sum(1 for e in bars if e.get("fill") == b.EMBER) == 1, name
             assert f"avg {b.short(avg)}" in [t.text for t in texts], name             # the average line carries its value
             letters = [t.text for t in texts if abs(float(t.get("y")) - (base + b.LET_DY)) < 0.01 and len(t.text or "") == 1]
             assert "".join(letters) == "".join("MTWTFSS"[datetime.date.fromisoformat(x["date"]).weekday()] for x in sh["days"]), (name, letters)
@@ -208,7 +230,7 @@ with tempfile.TemporaryDirectory() as tmp:
         if max(hrs):
             hp = hrs.index(max(hrs))
             cells = {int(e.get("data-h")): e.get("fill") for e in root.iter() if e.get("class") == "cell"}
-            assert cells[hp] == b.INK and b.RED not in cells.values(), name         # peak hour is the brightest cell, no red
+            assert cells[hp] == b.INK and b.EMBER not in cells.values(), name         # peak hour is the brightest cell, no red
             assert f"peak {hp % 12 or 12}{'a' if hp < 12 else 'p'}" in [t.text for t in texts], name
         else:
             assert not reds and not [t.text for t in texts if (t.text or "").startswith("peak ")], name
@@ -235,7 +257,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert b.build(d1) == b.build(d2)                                                  # byte-identical rebuilds
     assert b.wob(1, 2, 3) == b.wob(1, 2, 3) and abs(b.wob(7)) <= 1
 
-# ---- polish: value labels, removed text, one continuous banner path, spacing groups
+# ---- polish: value labels, removed text, spacing groups, panel titles
 with tempfile.TemporaryDirectory() as tmp:
     assert [b.short(v) for v in (0, 5, 950, 1_200, 48_000_000, 1_234_000_000, 6_278_959, 9_960_000, 999_700_000, 12_300_000_000)] ==         ["0", "5", "950", "1.2K", "48M", "1.2B", "6.3M", "10M", "1.0B", "12B"]
     vals = [0, 6_278_959, 208_125_014, 0, 0, 6_596_181, 0, 0, 129_668_677, 192_071_521, 235_822_793, 6_373_315, 0, 75_839_768]
@@ -245,10 +267,10 @@ with tempfile.TemporaryDirectory() as tmp:
     texts = [t.text for t in root.iter(NS + "text")]
     for gone in ("hollow = no usage", "best day", "peak", "avg"):
         assert gone not in texts, gone                                                   # standalone labels are gone
-    assert any((t or "").startswith("avg ") for t in texts) and "breathe" in texts
+    assert any((t or "").startswith("avg ") for t in texts) and "breathe" not in texts and "PNEU" not in texts   # the name lives in the header now
     labels = {int(t.get("data-day")): (t.text, t.get("fill"), float(t.get("x")), float(t.get("y"))) for t in root.iter(NS + "text") if t.get("data-day")}
     mx = max(vals)
-    assert labels[10][0] == "236M" and labels[10][1] == b.RED and labels[13][0] == "76M"      # peak (red) and today always labelled
+    assert labels[10][0] == "236M" and labels[10][1] == b.EMBER and labels[13][0] == "76M"      # peak (red) and today always labelled
     assert all(vals[i] and labels[i][0] == b.short(vals[i]) for i in labels) and not any(vals[i] == 0 for i in labels)
     boxes = [(x - b.label_w(t) / 2, x + b.label_w(t) / 2, y - 16, y + 5) for t, _, x, y in labels.values()]
     for i, A in enumerate(boxes):
@@ -258,40 +280,9 @@ with tempfile.TemporaryDirectory() as tmp:
     xs = [100 + 20 * i for i in range(6)]
     got = b.daily_labels([1000, 900, 5, 800, 3, 4], xs, {i: 100 for i in range(6)}, 0, 5)
     assert set(got) == {0, 3, 5}, set(got)        # <15% bars (2, 4) skipped, then 900 dropped next to the peak; peak and today kept
-    # banner: one path, left centre -> right centre, dot at the arc-length midpoint region; keyframes use the computed arrival
-    d = data({day(0): 1}, {"Python": 1}, tmp)
-    svg = b.build(d)
-    root = ET.fromstring(svg)
-    import qc_breath as qb
-    classes = [e.get("class") for e in root.iter(NS + "path") if e.get("class") in ("base", "glow", "bright")]
-    assert classes == ["base", "base", "glow", "glow", "bright", "bright"] and all(e.get("pathLength") == "1" for e in root.iter(NS + "path") if e.get("class") in ("base", "glow", "bright"))
-    bright = [e for e in root.iter(NS + "path") if e.get("class") == "bright"]
-    g = b.banner_geometry({**d, "logo": b.read("logo.json")}, 0)
-    cx, cy = g["dot"]
-    assert bright[0].get("d") == g["d_left"] and bright[1].get("d") == g["d_right"]
-    assert g["d_right"].startswith(f"M{cx:.2f} {cy:.2f}C") and g["d_left"].endswith(f"{cx:.2f} {cy:.2f}")          # both halves meet exactly on the dot, no gap
-    assert g["samples"][0][0] < cx < g["samples"][-1][0]                                                             # left centre -> dot -> right centre
-    an = qb.banner_anims(svg)
-    assert an["loop"] == b.LOOP == 12.0 and (b.INHALE, b.HOLD, b.EXHALE) == (4.0, 2.0, 6.0) and (b.LEFT_S, b.LEFT_E, b.RIGHT_S, b.RIGHT_E) == (0.0, 4.0, 6.0, 12.0)
-    dense = [k / 100 for k in range(0, 1201)]
-    for side, (s, e) in (("left", (b.LEFT_S, b.LEFT_E)), ("right", (b.RIGHT_S, b.RIGHT_E))):
-        L = [qb.seg_len(an, side, tt) for tt in dense]
-        assert min(L) >= 0 and all(abs(x) < 1e-9 for tt, x in zip(dense, L) if tt <= s or tt >= e)               # zero outside its phase, never negative
-        assert abs(max(L) - (2 * math.sin(math.pi / 4) - 1)) < 5e-3 and abs(qb.seg_len(an, side, e)) < 1e-9       # peaks near 0.41, exactly 0 at phase end
-        for tt in dense:
-            op = qb.value_at(an[side]["opacity"], tt, an["loop"])
-            assert not (tt < s or tt > e) or op == 0, (side, tt)                                                    # opacity 0 outside the phase
-            assert qb.value_at(an[side]["cap"], tt, an["loop"]) != "round" or qb.seg_len(an, side, tt) > 0         # round caps only while len > 0
-        assert len(an[side]["len"].get("values").split(";")) >= b.STEPS + 1                                         # 16+ keyframes per phase from the formulas
-    for u_ in (0.0, 0.25, 0.5, 0.75, 1.0):
-        assert abs(b.line_len(u_) - max(0.0, math.sin(math.pi * u_ / 2) - (1 - math.cos(math.pi * u_ / 2)))) < 1e-12
-    dots = [qb.value_at(an["dot"], tt, an["loop"]) for tt in dense]
-    assert abs(dense[dots.index(max(dots))] - 4.0) < 0.011 and abs(dots[0] - b.DOT_REST_OPACITY) < 1e-9 and abs(dots[1200] - b.DOT_REST_OPACITY) < 1e-9
-    assert all(abs(dots[k] - max(dots)) < 1e-9 for k in range(400, 601)) and abs(qb.value_at(an["dot"], 2.5, 12.0) - dots[0]) < 1e-9   # dot constant at peak through the hold
-    assert all(qb.seg_len(an, sd, tt) == 0 for sd in ("left", "right") for tt in dense if 4.0 <= tt <= 6.0)                           # both lines absent during the hold
     # groups for the spacing QC exist
     ids = {e.get("id") for e in root.iter(NS + "g") if e.get("id")}
-    assert {"sec-banner", "sec-tokens", "sec-daily", "sec-tod", "sec-weekday", "sec-activity", "sec-streak", "sec-langs", "sec-stack", "sec-footer"} <= ids
+    assert "sec-banner" not in ids and {"sec-tokens", "sec-daily", "sec-tod", "sec-weekday", "sec-activity", "sec-streak", "sec-langs", "sec-stack", "sec-footer"} <= ids
     # activity average: dashed line at the mean of the 31 shown values, labelled "avg N"
     d = data({day(0): 6, day(1): 2, day(2): 0, day(3): 16}, {"Python": 1}, tmp)
     root = ET.fromstring(b.build(d))
@@ -301,22 +292,24 @@ with tempfile.TemporaryDirectory() as tmp:
     assert b.fmt_mean(7.456) == "7.5" and b.fmt_mean(14.4) == "14"
     # every progress bar fill is the card's red; tracks stay dark grey
     root = ET.fromstring(b.build(d))
-    assert all(e.get("fill") == b.RED for e in fills(root)) and all(e.get("fill") == b.TRACK for e in root.iter() if e.get("class") == "trk")
-    # layered header: draw order, shared axis, dot at the middle of the capital letters, tagline centred
-    svg = b.build(data({day(0): 1}, {"Python": 1}, tmp))
-    order = [svg.index(k) for k in ('class="base"', 'class="glow"', 'class="bright"', 'class="dotw"', 'id="title"')]
-    assert order == sorted(order) and svg.index('breathe') > order[-1]                                 # lines and dot, then the title on top (note after it)
-    root = ET.fromstring(svg)
-    gl = [e for e in root.iter(NS + "path") if e.get("data-ink-l")]
-    assert [e.get("id")[-1] for e in gl] == list("PNEU")
-    Nr, El = float(gl[1].get("data-ink-r")), float(gl[2].get("data-ink-l"))
-    dot = [e for e in root.iter(NS + "circle") if e.get("class") == "dots"][0]
-    dcx, dcy, r = float(dot.get("cx")), float(dot.get("cy")), float(dot.get("r"))
-    assert abs((Nr + El) / 2 - b.W / 2) < 0.01 and abs(dcx - b.W / 2) < 0.01                       # gap axis = card centre = dot x
-    assert abs((dcx - r - Nr) - (El - (dcx + r))) < 0.01                   # equal air on both sides of the dot
-    import re as _re
-    ty, k = (lambda m_: (float(m_.group(1)), float(m_.group(2))))(_re.search(r"translate\([-\d.]+ ([-\d.]+)\) scale\(([\d.]+)", gl[0].get("transform")))
-    assert abs((ty - 730 * k / 2) - dcy) < 0.05                                                      # dot y = middle of the capital letters
-    tag = [t_ for t_ in root.iter(NS + "text") if t_.text and t_.text.startswith("systems")][0]
-    assert abs(float(tag.get("x")) - b.W / 2) < 0.01 and tag.get("text-anchor") == "middle" and float(tag.get("y")) > ty
+    assert all(e.get("fill") == b.EMBER for e in fills(root)) and all(e.get("fill") == b.TRACK for e in root.iter() if e.get("class") == "trk")
+    # panel titles: bold, full ink, one per panel
+    titles = [t_ for t_ in root.iter(NS + "text") if t_.get("class") == "ptitle"]
+    panels = [e for e in root.iter(NS + "rect") if e.get("class") == "panel"]
+    assert [t_.text for t_ in titles][:2] == ["Tokens", "Models"] and len(titles) == len(panels) >= 6
+    assert all(t_.get("font-weight") == "700" and t_.get("fill") == b.INK for t_ in titles)
+
+# ---- header: self-contained, wordmark from outlines, ember at the moth's head, motion off under reduced motion
+import build_header as hd
+svg = hd.build()
+root = ET.fromstring(svg)
+img = next(root.iter(NS + "image"))
+assert img.get("href").startswith("data:image/webp;base64,") and "<script" not in svg
+assert not re.findall(r'(?:href|src)="(?!data:|#)', svg) and "url(http" not in svg
+assert root.find(NS + "g[@id='wordmark']").get("aria-label") == "Pneu" and len(list(root.find(NS + "g[@id='wordmark']"))) == 4
+assert "systems for human performance" in svg and "builds websites" in svg and "prefers-reduced-motion" in svg
+glow = next(e for e in root.iter(NS + "circle") if e.get("class") == "glow")
+x, y, w, h = (float(img.get(k)) for k in ("x", "y", "width", "height"))
+assert x + 0.4 * w < float(glow.get("cx")) < x + 0.6 * w and y < float(glow.get("cy")) < y + 0.3 * h   # on the head, top centre
+assert float(root.get("width")) == b.W and len(svg.encode()) < 400_000
 print("all edge-case checks passed")

@@ -1,3 +1,7 @@
 logs/
 qc/
 __pycache__/
+.card/
+# token data is committed to the `card` branch; local runs write here
+data/tokens.json
+data/usage-shape.json

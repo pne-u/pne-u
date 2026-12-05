@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Sum token usage from local Claude Code logs (plus ~/.codex/sessions if that folder exists) into data/tokens.json.
+"""Sum token usage from local Claude Code logs (plus ~/.codex/sessions if that folder exists) into tokens.json.
 
-  python scripts/scan_tokens.py          write data/tokens.json
-  python scripts/scan_tokens.py --push   also pull --rebase, commit if changed, push (retry once); errors go to logs/token-sync.log
+  python scripts/scan_tokens.py          write data/tokens.json + data/usage-shape.json locally (git-ignored on main)
+  python scripts/scan_tokens.py --push   commit them to the `card` branch through a worktree at .card/ and push (retry once);
+                                         errors go to logs/token-sync.log
+The data is committed to `card`, never to main: GitHub only counts commits on the default branch as contributions, so
+these scheduled commits can no longer keep the profile streak alive on their own (they did from Oct 16 to Dec 2026).
 Only aggregates are written; "since" is the earliest log timestamp found.
 """
 import datetime, glob, json, os, pathlib, re, subprocess, sys
@@ -12,6 +15,7 @@ HOME = os.path.expanduser("~")
 TOKENS = ROOT / "data" / "tokens.json"
 SHAPE = ROOT / "data" / "usage-shape.json"
 LOG = ROOT / "logs" / "token-sync.log"
+CARD = ROOT / ".card"   # git worktree of the `card` branch
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 IDENTITY = ["-c", "user.name=Pneu", "-c", "user.email=238723547+pne-u@users.noreply.github.com"]  # GitHub noreply address, never a personal one
 
@@ -115,8 +119,8 @@ def compute():
     return {"total": c + x, "claude": c, "codex": x, "since": min(c_first, x_first), "models": top_models(fams)}, usage_shape(msgs)
 
 
-def git(*args):
-    done = subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True, encoding="utf-8",
+def git(*args, cwd=ROOT):
+    done = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, encoding="utf-8",
                           creationflags=NO_WINDOW, timeout=120)
     if done.returncode:
         raise RuntimeError(f"git {' '.join(args)}: {(done.stderr or done.stdout).strip()[:300]}")
@@ -131,22 +135,34 @@ def write(out, path=TOKENS):
     return True
 
 
+def card_worktree():
+    """.card/ checked out on the `card` branch, up to date with origin."""
+    git("fetch", "origin", "card")
+    if not (CARD / ".git").exists():
+        git("worktree", "prune")
+        git("worktree", "add", "--force", "-B", "card", str(CARD), "origin/card")
+    git("pull", "--rebase", "--autostash", "origin", "card", cwd=CARD)
+
+
 def sync():
-    git("pull", "--rebase", "--autostash", "origin", "main")
+    git("pull", "--rebase", "--autostash", "origin", "main")   # keeps this script current: the scheduled task self-updates
+    card_worktree()
     out, shape = compute()
-    changed = [write(out), write(shape, SHAPE)]
+    (CARD / "data").mkdir(exist_ok=True)
+    changed = [write(out, CARD / "data" / "tokens.json"), write(shape, CARD / "data" / "usage-shape.json")]
     if not any(changed):
         log(f"unchanged total={out['total']}, no commit")
         return
-    git("add", "data/tokens.json", "data/usage-shape.json")
-    git(*IDENTITY, "commit", "-m", f"Update token totals ({out['total']:,})")
-    git("push", "origin", "HEAD:main")
-    log(f"pushed {git('rev-parse', '--short', 'HEAD')} total={out['total']}")
+    git("add", "data/tokens.json", "data/usage-shape.json", cwd=CARD)
+    git(*IDENTITY, "commit", "-m", f"Update token totals ({out['total']:,})", cwd=CARD)
+    git("push", "origin", "HEAD:card", cwd=CARD)
+    log(f"pushed card@{git('rev-parse', '--short', 'HEAD', cwd=CARD)} total={out['total']}")
 
 
 def main():
     if "--push" not in sys.argv:
         out, shape = compute()
+        TOKENS.parent.mkdir(exist_ok=True)
         write(out)
         write(shape, SHAPE)
         print(out, shape["today"], shape["weekdays"])

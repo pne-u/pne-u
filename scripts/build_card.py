@@ -1,29 +1,23 @@
 #!/usr/bin/env python3
-"""Draws assets/card.svg ("breath" design) from data/*.json, the GitHub contribution calendar and language bytes.
+"""Draws the stats card (assets/card.svg on the `card` branch) from the GitHub contribution calendar, language bytes,
+the token data (tokens.json, usage-shape.json) and data/*.json. The header above it is scripts/build_header.py.
 
-  python scripts/build_card.py                 online: gh api (GH_TOKEN or a logged-in gh)
-  python scripts/build_card.py --offline DIR   DIR/contributions.json + DIR/languages.json, no network
+  python scripts/build_card.py [--data-dir D] [--out F]   online: gh api (GH_TOKEN or a logged-in gh)
+  python scripts/build_card.py --offline DIR              DIR/contributions.json + DIR/languages.json
+                                                          (+ optional DIR/automation.json), no network
+Contribution counts exclude this repo's own automated commits (see automation_by_day), so the streak, the
+activity bars and the total reflect real activity only.
   python scripts/build_card.py --fetch-icons   cache simple-icons paths into data/icons.json
 
 Stdlib only. The SVG has no scripts, no external requests, no web fonts: a monospace system stack and
 inlined icon paths, one OFL display font subset (data/display-font.b64). Own #0A0A0A background, so it reads the
 same in light and dark mode. Motion is CSS inside the SVG and is off under prefers-reduced-motion.
 """
-import argparse, datetime, json, math, pathlib, re, subprocess, urllib.error, urllib.request, zlib
+import argparse, collections, datetime, json, math, pathlib, re, subprocess, urllib.error, urllib.request, zlib
 from xml.sax.saxutils import escape
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 ICON_URL = "https://cdn.jsdelivr.net/npm/simple-icons@13.21.0/icons/{}.svg"
-
-# Breath timeline: seconds on one loop. Every keyframe time in the banner is derived from these.
-INHALE, HOLD, EXHALE = 4.0, 2.0, 6.0
-LOOP = INHALE + HOLD + EXHALE
-LEFT_S, LEFT_E = 0.0, INHALE           # left line: grows from the left spiral's centre, collapses into the dot
-RIGHT_S, RIGHT_E = INHALE + HOLD, LOOP # right line: grows out of the dot, collapses at the right spiral's centre
-DOT_WARM = INHALE - 1.5                # dot warms over the last 1.5s of the inhale, holds the peak through HOLD, eases to rest across EXHALE
-DOT_REST_OPACITY = 0.55
-STEPS = 20                             # linear keyframes per phase
-
 
 # ---------------------------------------------------------------- data
 
@@ -85,6 +79,33 @@ def streaks(days, today):
     return cur, best
 
 
+IDENTITY_EMAIL = "238723547+pne-u@users.noreply.github.com"
+AUTOMATED = re.compile(r"^Update (profile card|token totals)\b")
+
+
+def automation_by_day(repo=ROOT):
+    """{UTC date: n} of this repo's own automated commits ("Update profile card", "Update token totals") authored with
+    the profile's noreply address. GitHub counted these as contributions while they landed on main (Oct 16 to the
+    move to the `card` branch), which kept the streak alive on days with no real activity. The contribution calendar
+    buckets days in UTC, so these do too. Needs full history (actions/checkout fetch-depth: 0)."""
+    try:
+        out = subprocess.run(["git", "-C", str(repo), "log", "--format=%aI%x09%ae%x09%s", "HEAD"], capture_output=True,
+                             text=True, encoding="utf-8", timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    days = collections.Counter()
+    for line in out.stdout.splitlines():
+        iso, email, subj = (line.split("\t", 2) + ["", ""])[:3]
+        if email.lower() == IDENTITY_EMAIL and AUTOMATED.match(subj):
+            days[datetime.datetime.fromisoformat(iso).astimezone(datetime.timezone.utc).date().isoformat()] += 1
+    return dict(days)
+
+
+def real_days(days, automated):
+    """Calendar counts minus the automated commits on the same day, never below zero."""
+    return {d: max(0, n - automated.get(d, 0)) for d, n in days.items()}
+
+
 def ma7(days, dates):
     """7-day moving average ending on each date; days the calendar lacks are skipped (partial window)."""
     out = []
@@ -103,32 +124,37 @@ def et_now(now):
     return now + datetime.timedelta(hours=-4 if dst else -5)
 
 
-def read(name, default=None):
-    p = ROOT / "data" / name
+DATA_DIR = ROOT / "data"   # tokens.json and usage-shape.json live on the `card` branch; --data-dir points at its checkout
+
+
+def read(name, default=None, base=None):
+    p = (base or ROOT / "data") / name
     if not p.exists() and default is not None:
         return default
     return json.loads(p.read_text(encoding="utf-8"))
 
 
-def gather(offline=None, now=None):
+def gather(offline=None, now=None, data_dir=None):
     now = now or datetime.datetime.now(datetime.timezone.utc)
     prof = read("profile.json")
+    data_dir = pathlib.Path(data_dir) if data_dir else DATA_DIR
     if offline:
         off = pathlib.Path(offline)
         cals = json.loads((off / "contributions.json").read_text(encoding="utf-8"))
         langs = json.loads((off / "languages.json").read_text(encoding="utf-8"))
+        auto = json.loads((off / "automation.json").read_text(encoding="utf-8")) if (off / "automation.json").exists() else {}
     else:
-        cals, langs = calendars_online(prof["login"], now), languages_online(prof["login"])
-    days = flatten(cals)
+        cals, langs, auto = calendars_online(prof["login"], now), languages_online(prof["login"]), automation_by_day()
+    days = real_days(flatten(cals), auto)
     today = et_now(now).date()  # day boundaries are US Eastern, same as the footer
     cur, best = streaks(days, today)
     last31 = [days.get(str(today - datetime.timedelta(days=i)), 0) for i in range(30, -1, -1)]
     icons = read("icons.json", {})
     tools = [t for t in read("stack.json")["tools"] if t.get("icon") in icons]  # no icon, no slot
     dates = [today - datetime.timedelta(days=i) for i in range(30, -1, -1)]
-    return {"prof": prof, "tools": tools, "tokens": read("tokens.json"), "shape": read("usage-shape.json", {}), "icons": icons, "langs": langs, "days": days,
+    return {"prof": prof, "tools": tools, "tokens": read("tokens.json", base=data_dir), "shape": read("usage-shape.json", {}, data_dir), "icons": icons, "langs": langs, "days": days,
             "dates": dates, "last31": last31, "ma": ma7(days, dates), "total": sum(days.values()),
-            "cur": cur, "best": best, "now": now}
+            "cur": cur, "best": best, "now": now, "automated": sum(auto.values())}
 
 
 def fetch_icons():
@@ -148,14 +174,14 @@ def fetch_icons():
 
 W, M = 830, 40
 IW = W - 2 * M
-BG, INK, SEC, BAR, TRACK, EMPTY, RED = "#0A0A0A", "#EFEBE0", "#CDC9BE", "#A6A399", "#262522", "#3A3935", "#FF6F61"
+BG, INK, SEC, BAR, TRACK, EMPTY = "#0A0A0A", "#EFEBE0", "#CDC9BE", "#A6A399", "#262522", "#3A3935"
+EMBER = "#EE9A5C"   # the one accent: the lit tip of the moth in the header (replaces the old #FF6F61 red)
 DIM, MID, AXIS = "#7C7A72", "#BDBAAE", "#5A5953"
 SHADES = [INK, "#CDC9BE", "#A6A399", "#7C7A72", "#5A5953"]  # fill brightness steps by rank
 SANS = "system-ui,'Segoe UI',Helvetica,Arial,sans-serif"
 DISP = "PneuMono,'JetBrains Mono',ui-monospace,Consolas,monospace"
 NOTE = "Caveat,'Segoe Script','Bradley Hand',cursive"
 SEED = 20261016  # fixed constant: wobble never depends on data, so shapes do not jitter between rebuilds
-BANNER_H = 100
 GAP = 50
 LEFT_W, RX = 520, 620
 RW = W - M - RX
@@ -206,7 +232,7 @@ def fit(s, size, max_w):
 
 
 def title(x, y, name):
-    return text(x, y, name, 18, SEC)
+    return text(x, y, name, 18, INK, weight="700", extra=' class="ptitle"')   # bold panel titles: readable at a glance
 
 
 def et_label(now):
@@ -282,207 +308,8 @@ def arrow(x1, y1, x2, y2, key):
             f'fill="none" stroke="{SEC}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>')
 
 
-# ---- banner
-
-def noisy_path(d, key, ax, ay):
-    it = iter(range(100000))
-
-    def sub(m):
-        i = next(it)
-        return f"{float(m.group(1)) + wob(key, i, 5) * ax:.2f} {float(m.group(2)) + wob(key, i, 6) * ay:.2f}"
-    return re.sub(r"(-?\d+(?:\.\d+)?) (-?\d+(?:\.\d+)?)", sub, d)
-
-
-# ---- banner: the traced double spiral at its original proportions, in its own row, as ONE continuous path
-# left tip -> inward/outward coils -> S-line -> red dot (exactly on the path) -> right coils -> right tip
-
-SPIRAL_W = 700      # the traced spiral is stretched to span most of the header width...
-SPIRAL_H = 110      # ...and fits a 100-120px band
-SPIRAL_CY = 62      # y of the spiral centre = the red dot = the middle of the capital letters
-HEADER_H = 134      # band height including the tagline
-DOT_R = 7           # radius of the red dot
-TITLE_SIZE = 64     # title font size in px (the title is drawn from glyph outlines)
-
-
-def parse_bez(d):
-    toks = re.findall(r"[MC]|-?\d+(?:\.\d+)?", d)
-    start, segs, i = None, [], 0
-    while i < len(toks):
-        if toks[i] == "M":
-            start = (float(toks[i + 1]), float(toks[i + 2]))
-            i += 3
-        else:
-            v = [float(t) for t in toks[i + 1:i + 7]]
-            segs.append(((v[0], v[1]), (v[2], v[3]), (v[4], v[5])))
-            i += 7
-    return start, segs
-
-
-def reverse_bez(start, segs):
-    pts = [start] + [s[2] for s in segs]
-    return segs[-1][2], [(c2, c1, pts[k]) for k, (c1, c2, _) in reversed(list(enumerate(segs)))]
-
-
-def bez_samples(p0, c1, c2, p1, n=32):
-    out, prev, total = [], p0, 0.0
-    for i in range(1, n + 1):
-        t, u = i / n, 1 - i / n
-        x = u ** 3 * p0[0] + 3 * u * u * t * c1[0] + 3 * u * t * t * c2[0] + t ** 3 * p1[0]
-        y = u ** 3 * p0[1] + 3 * u * u * t * c1[1] + 3 * u * t * t * c2[1] + t ** 3 * p1[1]
-        total += math.hypot(x - prev[0], y - prev[1])
-        prev = (x, y)
-        out.append((x, y, total))
-    return total, out
-
-
-def banner_geometry(d, y=0):
-    """The merged spiral path in page coordinates (hand-made wobble applied), its length, the arc length to the dot, sample points."""
-    lg = d["logo"]
-    dx, dy, _ = lg["dot"]
-    sx, sy = SPIRAL_W / 300, SPIRAL_H / 150
-    cx, cy = W / 2, y + SPIRAL_CY
-    T = lambda p: (cx + (p[0] - dx) * sx, cy + (p[1] - dy) * sy)
-    _, lsegs = parse_bez(noisy_path(lg["left"], 0, 1.0 / sx, 1.0 / sy))      # runs dot -> left tip
-    _, rsegs = parse_bez(noisy_path(lg["right"], 1, 1.0 / sx, 1.0 / sy))     # runs dot -> right tip
-    start, lrev = reverse_bez((dx, dy), lsegs)                              # left tip -> dot; both arms start exactly on the dot
-    lrev = [(T(a), T(b), T(c)) for a, b, c in lrev]
-    rsegs = [(T(a), T(b), T(c)) for a, b, c in rsegs]
-    start = T(start)
-    cmd = lambda c1, c2, p: f"C{c1[0]:.2f} {c1[1]:.2f} {c2[0]:.2f} {c2[1]:.2f} {p[0]:.2f} {p[1]:.2f}"
-    path = f"M{start[0]:.2f} {start[1]:.2f}" + "".join(cmd(*seg) for seg in lrev) + "".join(cmd(*seg) for seg in rsegs)
-    d_left = f"M{start[0]:.2f} {start[1]:.2f}" + "".join(cmd(*seg) for seg in lrev)          # left spiral centre -> outward -> S-line -> dot
-    d_right = f"M{cx:.2f} {cy:.2f}" + "".join(cmd(*seg) for seg in rsegs)                    # dot -> right spiral inward to its centre (starts exactly on the dot)
-    total, cur, samples, l_dot = 0.0, start, [(start[0], start[1], 0.0)], 0.0
-    for part, segs in ((0, lrev), (1, rsegs)):
-        for c1, c2, p in segs:
-            length, pts = bez_samples(cur, c1, c2, p)
-            samples += [(x, yy, total + l) for x, yy, l in pts]
-            total, cur = total + length, p
-        if part == 0:
-            l_dot = total
-    return {"d": path, "d_left": d_left, "d_right": d_right, "total": total, "l_dot": l_dot, "samples": samples, "dot": (cx, cy)}
-
-
-# ---- breath: two SMIL lines (left centre -> dot, dot -> right centre) that lengthen, then collapse to nothing, plus the dot's warm-up
-
-def smooth(x):
-    return x * x * (3 - 2 * x)
-
-
-def line_tail(u):
-    return 1 - math.cos(math.pi * u / 2)
-
-
-def line_len(u):
-    """Visible length of a half (share of its pathLength) at phase progress u: head - tail with head = sin(pi u / 2), tail = 1 - cos(pi u / 2).
-    0 at u = 0, about 0.41 at u = 0.5, exactly 0 again at u = 1 (head = tail = 1). Never negative."""
-    return max(0.0, math.sin(math.pi * u / 2) - line_tail(u))
-
-
-def kt(t):
-    return f"{t / LOOP:.10g}"
-
-
-def animate(attr, times, values, calc="linear", tag="animate", extra=""):
-    return (f'<{tag} attributeName="{attr}"{extra} dur="{LOOP:g}s" repeatCount="indefinite" calcMode="{calc}" '
-            f'keyTimes="{";".join(kt(t) for t in times)}" values="{";".join(values)}"/>')
-
-
-def line_anims(s, e, peak):
-    """SMIL for one overlay path active from s to e seconds of the loop: dasharray 'len 2', dashoffset -tail (STEPS+1 linear keyframes per
-    phase), opacity discrete (0 outside the phase), round caps only while the segment has length."""
-    pts = [(s + (e - s) * k / STEPS, k / STEPS) for k in range(STEPS + 1)]
-    times = ([0.0] if s > 0 else []) + [t for t, _ in pts] + ([LOOP] if e < LOOP else [])
-    us = ([None] if s > 0 else []) + [u for _, u in pts] + ([None] if e < LOOP else [])
-    dash = [f"{line_len(u):.5f} 2" if u is not None else "0 2" for u in us]
-    off = [f"{-line_tail(u):.5f}" if u is not None else ("0" if i == 0 else "-1") for i, u in enumerate(us)]
-    otimes, ovals = ([0.0, e, LOOP], [f"{peak:g}", "0", "0"]) if s == 0 else ([0.0, s, e, LOOP], ["0", f"{peak:g}", "0", "0"])
-    ctimes, cvals = [0.0, pts[1][0], e, LOOP], ["butt", "round", "butt", "butt"]
-    if e == LOOP:   # the phase ends with the loop: no duplicate keyTime
-        otimes, ovals, ctimes, cvals = otimes[:-1], ovals[:-1], ctimes[:-1], cvals[:-1]
-    return (animate("stroke-dasharray", times, dash) + animate("stroke-dashoffset", times, off)
-            + animate("opacity", otimes, ovals, "discrete") + animate("stroke-linecap", ctimes, cvals, "discrete"))
-
-
-def dot_curve():
-    """(times, f): f = 0 at rest, 1 at the peak. Warms from DOT_WARM, peaks exactly at LEFT_E, holds through HOLD, cosine-eases to rest across EXHALE."""
-    ts, fs = [0.0], [0.0]
-    for k in range(11):
-        ts.append(DOT_WARM + (LEFT_E - DOT_WARM) * k / 10)
-        fs.append(smooth(k / 10))
-    ts.append(RIGHT_S)
-    fs.append(1.0)
-    for k in range(1, 25):
-        ts.append(RIGHT_S + (LOOP - RIGHT_S) * k / 24)
-        fs.append(0.5 + 0.5 * math.cos(math.pi * k / 24))
-    return ts, fs
-
-
 def grp(name, parts):
     return f'<g id="sec-{name}">' + "".join(parts) + "</g>"
-
-
-def title_layout(name, size, mid_gap):
-    """Lay the title out from real glyph outlines (data/title-glyphs.json, same font as the embedded display font).
-    The two middle letters are pushed apart until their INK edges are mid_gap apart; the shared axis is the midpoint of that gap
-    (right ink edge of the left middle letter + left ink edge of the right middle letter) / 2. Returns (letters, axis, total_width, cap_px)."""
-    gl = read("title-glyphs.json")
-    k = size / gl["upem"]
-    chars, mid = list(name), len(name) // 2
-    x, pos = 0.0, []
-    for i, ch in enumerate(chars):
-        g = gl["glyphs"][ch]
-        if i == mid:
-            x += max(0.0, mid_gap - ((x + g["bbox"][0] * k) - pos[-1]["ink_r"]))
-        pos.append({"ch": ch, "x": x, "ink_l": x + g["bbox"][0] * k, "ink_r": x + g["bbox"][2] * k, "g": g})
-        x += g["adv"] * k
-    axis = (pos[mid - 1]["ink_r"] + pos[mid]["ink_l"]) / 2
-    return pos, axis, pos[-1]["ink_r"] - pos[0]["ink_l"], gl["cap"] * k
-
-
-def p_banner(d, y, css):
-    """Header band, back to front: dim base lines, soft glow lines, bright lines, the dot (warms as the left line collapses into it), then the
-    PNEU title, tagline and note on top so the name is legible in every frame."""
-    g = banner_geometry(d, y)
-    cx, cy = g["dot"]                       # the red dot: x = the title's gap axis = card centre, y = middle of the capital letters
-    halves = ((g["d_left"], LEFT_S, LEFT_E), (g["d_right"], RIGHT_S, RIGHT_E))
-    common = lambda dd: f'd="{dd}" pathLength="1" fill="none" stroke="{INK}" stroke-linejoin="round"'
-    base = [f'<path class="base" {common(dd)} stroke-linecap="round" stroke-width="2.8" opacity=".35"/>' for dd, _, _ in halves]
-    glow = [f'<path class="glow" {common(dd)} stroke-width="5.6" stroke-linecap="butt" stroke-dasharray="0 2" stroke-dashoffset="0" opacity="0">'
-            + line_anims(s, e, 0.25) + "</path>" for dd, s, e in halves]
-    bright = [f'<path class="bright" {common(dd)} stroke-width="2.8" stroke-linecap="butt" stroke-dasharray="0 2" stroke-dashoffset="0" opacity="0">'
-              + line_anims(s, e, 1) + "</path>" for dd, s, e in halves]
-    ts, fs = dot_curve()
-    ring = (f'<circle class="ring" r="{DOT_R * 3}" fill="{RED}" opacity="0">' + animate("opacity", ts, [f"{0.45 * f:.4f}" for f in fs])
-            + animate("transform", ts, [f"{1 + 0.25 * f:.4f}" for f in fs], tag="animateTransform", extra=' type="scale"') + "</circle>")
-    core = (f'<circle class="dot" r="{DOT_R}" fill="{RED}" opacity="{DOT_REST_OPACITY}">'
-            + animate("opacity", ts, [f"{DOT_REST_OPACITY + (1 - DOT_REST_OPACITY) * f:.4f}" for f in fs])
-            + animate("transform", ts, [f"{1 + 0.2 * f:.4f}" for f in fs], tag="animateTransform", extra=' type="scale"') + "</circle>")
-    dot = [f'<g class="dotw" transform="translate({cx:.2f} {cy:.2f})">{ring}{core}</g>',
-           f'<circle class="dots" cx="{cx:.2f}" cy="{cy:.2f}" r="{DOT_R}" fill="{RED}" opacity=".8" display="none"/>']   # static dot for reduced motion
-    name = clip(d["prof"]["name"].upper(), 12)
-    gl = read("title-glyphs.json")
-    mid_gap = 0                              # natural letter spacing: the title reads as one word, the dot sits on top of it
-    title, size = [], TITLE_SIZE
-    if all(c in gl["glyphs"] for c in name):
-        _, _, width, _ = title_layout(name, size, mid_gap)
-        size = min(size, size * (W - 2 * MG - 40) / width)
-        letters, axis, width, cap = title_layout(name, size, mid_gap)
-        x0, base_y = cx - axis, cy + cap / 2   # shift so the axis lands on the card centre; baseline puts the cap-height middle on the dot
-        k = size / gl["upem"]
-        for i, lt in enumerate(letters):
-            title.append(f'<path id="t{i}-{lt["ch"]}" d="{lt["g"]["d"]}" transform="translate({x0 + lt["x"]:.2f} {base_y:.2f}) scale({k:.5f} {-k:.5f})" '
-                         f'fill="{INK}" data-ink-l="{x0 + lt["ink_l"]:.2f}" data-ink-r="{x0 + lt["ink_r"]:.2f}"/>')
-        title = [f'<g id="title" role="img" aria-label="{escape(name)}">' + "".join(title) + "</g>"]
-    else:                                    # glyph not available: plain text on the same axis
-        size = fit(name, 40, 520)
-        base_y = cy + size * 0.365
-        title = [disp(cx, round(base_y, 1), name, size, INK, "middle")]
-    outline = f' stroke="{BG}" stroke-width="4" paint-order="stroke" stroke-linejoin="round"'
-    if d["prof"].get("tagline"):
-        title.append(text(cx, round(base_y + 34, 1), d["prof"]["tagline"], 18, SEC, "middle", extra=outline))   # centred under the title, same axis
-    title.append(note(MG + 4, y + 30, "breathe"))
-    return [grp("banner", base + glow + bright + dot + title)], HEADER_H
 
 
 # ---- usage shape (daily tokens, time of day, weekday)
@@ -611,7 +438,7 @@ def sec_daily(d, x, y, w, css=None):
             continue
         h = max(1.5, HM * v / top)
         tops[i] = base - h
-        col = RED if i == peak else (DIM if v < 0.5 * avg else INK)
+        col = EMBER if i == peak else (DIM if v < 0.5 * avg else INK)
         out.append(vbar(xc, BW, base - h, base, col, kid("db") + i, "dbar", f' data-v="{v}" data-h="{h:.3f}" data-base="{base}" data-top="{top}"'))
     for i, xc in enumerate(xcs):
         out.append(text(round(xc, 1), base + LET_DY, "MTWTFSS"[datetime.date.fromisoformat(days[i]["date"]).weekday()], AXIS_PX, SEC, "middle"))
@@ -631,7 +458,7 @@ def sec_daily(d, x, y, w, css=None):
             lift = 18   # would overlap the peak's label horizontally
         elif any(j != i and tj < tops[i] - 6 and abs(xcs[j] - xcs[i]) < hw + BW / 2 + 1 for j, tj in tops.items()):
             lift = 18   # would land on a taller neighbouring bar
-        out.append(text(round(xcs[i], 1), round(tops[i] - 6 - lift, 1), short(vals[i]), 16, RED if i == peak else SEC, "middle", extra=f' data-day="{i}" data-lift="{lift}"' + bg))
+        out.append(text(round(xcs[i], 1), round(tops[i] - 6 - lift, 1), short(vals[i]), 16, EMBER if i == peak else SEC, "middle", extra=f' data-day="{i}" data-lift="{lift}"' + bg))
     return out, LET_DY + 14 + 4 + (base - y)
 
 
@@ -724,7 +551,7 @@ def sec_tokens(d, x, y, w, css, h=None):
     base_y = y + max(30, (H - block) / 2) + cap      # the number and the bar are centred together in the card, below the title
     out = [title(x, y + 16, "Tokens"), disp(x, round(base_y, 1), n(total), hs)]
     by, bw = round(base_y + 16, 1), w - 136          # room for '123.5% of 10B' at the right end
-    out.append(bar_row(x, x + bw, by + 6, 12, frac, RED, "goal", "goal"))
+    out.append(bar_row(x, x + bw, by + 6, 12, frac, EMBER, "goal", "goal"))
     fw = bw * min(frac, 1)
     if fw > 4:
         out += [f'<clipPath id="fc"><rect x="{x}" y="{by}" width="{fw:.2f}" height="12"/></clipPath>',
@@ -743,7 +570,7 @@ def sec_models(d, x, y, w, css=None):
     out = [title(x, y + 16, "Models")]
     for i, (k, v) in enumerate(segs):
         yr = y + 30 + i * 22
-        out += [text(x, yr + 16, k, 18), bar_row(x + 70, x + w - 60, yr + 10, 10, pct[k] / 1000, RED, "m" + k, k),
+        out += [text(x, yr + 16, k, 18), bar_row(x + 70, x + w - 60, yr + 10, 10, pct[k] / 1000, EMBER, "m" + k, k),
                 text(x + w, yr + 16, f"{pct[k] / 10:.1f}%", 18, INK, "end")]
     return out, 30 + max(len(segs), 1) * 22
 
@@ -785,7 +612,7 @@ def sec_activity(d, x, y, w, css=None):
 
 def sec_streak(d, x, y, w, css=None):
     out = [title(x, y + 16, "Streak")]
-    for xx, v, lab, col in ((x, d["cur"], "now", RED if d["cur"] else INK), (x + 86, d["best"], "best", INK)):
+    for xx, v, lab, col in ((x, d["cur"], "now", EMBER if d["cur"] else INK), (x + 86, d["best"], "best", INK)):
         out += [num(xx, y + 54, str(v), d["num_streak"], col), text(xx, y + 76, lab, 16, SEC)]
     if d["cur"] >= 3:
         out += [note(x + 66, y + 22, "on a run", 20), arrow(x + 62, y + 26, x + 30, y + 26, kid("run"))]
@@ -800,7 +627,7 @@ def sec_langs(d, x, y, w, css=None):
         return out + [text(x, y + 52, "No language data", 18, SEC)], 60
     for i, (name, b_) in enumerate(langs):
         ry, p = y + 30 + i * 22, b_ / tot
-        out += [text(x, ry + 15, clip(name, 10), 18), bar_row(x + 104, x + w - 60, ry + 10, 10, p, RED, "l" + name, name),
+        out += [text(x, ry + 15, clip(name, 10), 18), bar_row(x + 104, x + w - 60, ry + 10, 10, p, EMBER, "l" + name, name),
                 text(x + w, ry + 15, f"{p * 100:.1f}%", 18, INK, "end")]
     return out, 30 + len(langs) * 22
 
@@ -850,12 +677,11 @@ def p_grid(d, y0, css):
 
 def build(d):
     # secondary numbers never exceed half the hero, even when a long token total shrinks the hero
-    d = {**d, "logo": read("logo.json"), "num_total": max(16, round(fit(n(d["tokens"]["total"]), HERO, COL_A + COL_B + PG - 2 * PAD) * 0.67)),
+    d = {**d, "num_total": max(16, round(fit(n(d["tokens"]["total"]), HERO, COL_A + COL_B + PG - 2 * PAD) * 0.67)),
          "num_streak": max(16, round(fit(n(d["tokens"]["total"]), HERO, COL_A + COL_B + PG - 2 * PAD) * 0.6))}
     css = []
-    banner, _ = p_banner(d, 0, css)
-    grid, bottom = p_grid(d, HEADER_H + 2, css)
-    parts = banner + grid
+    grid, bottom = p_grid(d, MG, css)
+    parts = grid
     foot = bottom + 22
     parts.append(grp("footer", [text(MG + 2, foot, f"Updated {et_label(d['now'])}", 16, SEC)]))
     height = foot + 12
@@ -882,12 +708,13 @@ def font_b64(name):
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--offline")
+    ap.add_argument("--data-dir", help="folder with tokens.json and usage-shape.json (the `card` branch checkout)")
     ap.add_argument("--fetch-icons", action="store_true")
     ap.add_argument("--out", default=str(ROOT / "assets" / "card.svg"))
     a = ap.parse_args(argv)
     if a.fetch_icons:
         return fetch_icons()
-    svg = build(gather(a.offline))
+    svg = build(gather(a.offline, data_dir=a.data_dir))
     pathlib.Path(a.out).write_text(svg, encoding="utf-8", newline="\n")
     print(f"wrote {a.out} ({len(svg.encode()):,} bytes)")
 

@@ -1,7 +1,7 @@
 """python tests/measure_layout.py [card.svg] : render the card in headless Edge and measure real bounding boxes of the bordered panels
 (<g id="sec-*"> with a <rect class="panel">). Checks: card height <= MAX_H (fits one screen), panels never overlap and are 6-14px apart,
 every panel's content sits inside its border with >= 8px padding, no two text boxes inside a panel overlap, nothing leaves the
-canvas, and the banner stays clear of the first row. Exits 1 on failure."""
+canvas, and any banner stays clear of the first row. Exits 1 on failure."""
 import json, pathlib, subprocess, sys, tempfile, time, urllib.request
 from websockets.sync.client import connect
 
@@ -84,11 +84,12 @@ def main(svg):
             bad.append(f"{name} padding {min(pad):.1f} < {MIN_PAD}")
         if ov:
             bad.append(f"{name} text overlap {ov}")
-    tops = min(P[n]["panel"][1] for n in names)
-    clear = tops - data["banner"][3]
-    print(f"banner content bottom {data['banner'][3]:.1f}, first panel top {tops:.1f}, clearance {clear:.1f}px")
-    if clear < 0:
-        bad.append("banner overlaps first row")
+    if data.get("banner"):   # the card has no banner since the header moved to assets/header.svg
+        tops = min(P[n]["panel"][1] for n in names)
+        clear = tops - data["banner"][3]
+        print(f"banner content bottom {data['banner'][3]:.1f}, first panel top {tops:.1f}, clearance {clear:.1f}px")
+        if clear < 0:
+            bad.append("banner overlaps first row")
     out = [n for n in names if P[n]["panel"][0] < canvas[0] or P[n]["panel"][2] > canvas[2] or P[n]["panel"][3] > canvas[3]]
     print("panels leaving the canvas:", out or "none")
     bad += [f"{n} leaves canvas" for n in out]
