@@ -267,7 +267,7 @@ with tempfile.TemporaryDirectory() as tmp:
     texts = [t.text for t in root.iter(NS + "text")]
     for gone in ("hollow = no usage", "best day", "peak", "avg"):
         assert gone not in texts, gone                                                   # standalone labels are gone
-    assert any((t or "").startswith("avg ") for t in texts) and "breathe" not in texts and "PNEU" not in texts   # the name lives in the header now
+    assert any((t or "").startswith("avg ") for t in texts) and "breathe" not in texts and "PNEU" not in texts   # the name is drawn as outlines
     labels = {int(t.get("data-day")): (t.text, t.get("fill"), float(t.get("x")), float(t.get("y"))) for t in root.iter(NS + "text") if t.get("data-day")}
     mx = max(vals)
     assert labels[10][0] == "236M" and labels[10][1] == b.EMBER and labels[13][0] == "76M"      # peak (red) and today always labelled
@@ -299,17 +299,28 @@ with tempfile.TemporaryDirectory() as tmp:
     assert [t_.text for t_ in titles][:2] == ["Tokens", "Models"] and len(titles) == len(panels) >= 6
     assert all(t_.get("font-weight") == "700" and t_.get("fill") == b.INK for t_ in titles)
 
-# ---- header: self-contained, wordmark from outlines, ember at the moth's head, motion off under reduced motion
-import build_header as hd
-svg = hd.build()
-root = ET.fromstring(svg)
-img = next(root.iter(NS + "image"))
-assert img.get("href").startswith("data:image/webp;base64,") and "<script" not in svg
-assert not re.findall(r'(?:href|src)="(?!data:|#)', svg) and "url(http" not in svg
-assert root.find(NS + "g[@id='wordmark']").get("aria-label") == "Pneu" and len(list(root.find(NS + "g[@id='wordmark']"))) == 4
-assert "systems for human performance" in svg and "builds websites" in svg and "prefers-reduced-motion" in svg
-glow = next(e for e in root.iter(NS + "circle") if e.get("class") == "glow")
-x, y, w, h = (float(img.get(k)) for k in ("x", "y", "width", "height"))
-assert x + 0.4 * w < float(glow.get("cx")) < x + 0.6 * w and y < float(glow.get("cy")) < y + 0.3 * h   # on the head, top centre
-assert float(root.get("width")) == b.W and len(svg.encode()) < 400_000
+# ---- backdrop: moth embedded, ember on the head at the card centre, body in the gutter, art behind every panel
+with tempfile.TemporaryDirectory() as tmp:
+    svg = b.build(data({day(0): 1}, {"Python": 1}, tmp))
+    root = ET.fromstring(svg)
+    geo = b.read("moth-backdrop.json")
+    img = next(root.iter(NS + "image"))
+    assert img.get("href").startswith("data:image/webp;base64,") and "<script" not in svg
+    glow = next(e for e in root.iter(NS + "circle") if e.get("class") == "glow")
+    assert abs(float(glow.get("cx")) - b.W / 2) < 0.01 and float(glow.get("cy")) < b.TOP                       # lit end centred in the title band
+    assert abs(float(img.get("x")) + geo["head"][0] - b.W / 2) < 0.01                                            # moth centred on the gutter
+    cw = (b.W - 2 * b.MG - b.GUT) / 2
+    panels = [e for e in root.iter(NS + "rect") if e.get("class") == "panel"]
+    assert all(float(e.get("x")) + float(e.get("width")) <= b.MG + cw + 0.01 or float(e.get("x")) >= b.MG + cw + b.GUT - 0.01 for e in panels)
+    assert all(float(e.get("y")) >= b.TOP - 0.01 for e in panels)                                                 # nothing on the title band
+    order = [svg.index(k) for k in ('id="sec-backdrop"', 'class="panel"')]
+    assert order == sorted(order)                                                                                # art first, data on top
+    bottoms = {round(float(e.get("y")) + float(e.get("height")), 2) for e in panels}
+    left_bottom = max(float(e.get("y")) + float(e.get("height")) for e in panels if float(e.get("x")) < b.W / 2)
+    right_bottom = max(float(e.get("y")) + float(e.get("height")) for e in panels if float(e.get("x")) > b.W / 2)
+    assert abs(left_bottom - right_bottom) < 0.01                                                                # columns end together
+    wm = root.find(".//" + NS + "g[@id='wordmark']")
+    assert wm is not None and wm.get("aria-label") == "PNEU" and len(list(wm)) == 4
+    texts = [t_.text for t_ in root.iter(NS + "text")]
+    assert "systems for human performance" in texts and "builds websites" in texts and any((t_ or "").startswith("Updated ") for t_ in texts)
 print("all edge-case checks passed")

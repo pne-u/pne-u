@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Draws the stats card (assets/card.svg on the `card` branch) from the GitHub contribution calendar, language bytes,
-the token data (tokens.json, usage-shape.json) and data/*.json. The header above it is scripts/build_header.py.
+"""Draws the profile card (assets/card.svg on the `card` branch): the Lung Moth backdrop (data/moth-backdrop.*, made by
+scripts/build_backdrop.py) with the PNEU title band and two columns of panels either side of the moth's body, from the
+GitHub contribution calendar, language bytes, the token data (tokens.json, usage-shape.json) and data/*.json.
 
   python scripts/build_card.py [--data-dir D] [--out F]   online: gh api (GH_TOKEN or a logged-in gh)
   python scripts/build_card.py --offline DIR              DIR/contributions.json + DIR/languages.json
@@ -13,7 +14,7 @@ Stdlib only. The SVG has no scripts, no external requests, no web fonts: a monos
 inlined icon paths, one OFL display font subset (data/display-font.b64). Own #0A0A0A background, so it reads the
 same in light and dark mode. Motion is CSS inside the SVG and is off under prefers-reduced-motion.
 """
-import argparse, collections, datetime, json, math, pathlib, re, subprocess, urllib.error, urllib.request, zlib
+import argparse, base64, collections, datetime, json, math, pathlib, re, subprocess, urllib.error, urllib.request, zlib
 from xml.sax.saxutils import escape
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -389,7 +390,8 @@ def daily_labels(vals, xcs, tops, peak, today):
 
 # ---- panels: compact grid of bordered sections
 
-PANEL, PANEL_LINE = "#121211", "#33322E"
+PANEL, PANEL_LINE = "#0F0F0E", "#3A3631"
+PANEL_ALPHA = 0.86   # panels are dark glass: the moth reads faintly through them, every mark on top stays crisp
 MG, PAD, PG = 24, 12, 8       # canvas margin, panel padding, gap between panels
 HM, WH, LET_DY = 54, 84, 22
 HERO = 43      # token hero size: clearly under the 64px title, still the largest stat
@@ -398,7 +400,8 @@ COL_A, COL_B, COL_C = 330, 192, 244   # shared column grid: left edges of the ri
 
 
 def panel(name, x, y, w, h, parts):
-    return grp(name, [f'<rect class="panel" x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="10" fill="{PANEL}" stroke="{PANEL_LINE}" stroke-width="1"/>'] + parts)
+    return grp(name, [f'<rect class="panel" x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="10" fill="{PANEL}" '
+                      f'fill-opacity="{PANEL_ALPHA}" stroke="{PANEL_LINE}" stroke-width="1"/>'] + parts)
 
 
 Y_STEPS = [10e6, 20e6, 25e6, 50e6, 100e6, 200e6, 250e6, 500e6, 1e9, 2e9, 5e9]
@@ -422,7 +425,7 @@ def sec_daily(d, x, y, w, css=None):
     x0, aw, BW = x + Y_MARGIN, w - Y_MARGIN - 4, 8   # plot starts right of the tick-label margin; BW: narrow enough that a centred label clears its neighbour
     pitch = aw / len(vals)
     base = y + 52 + HM   # 28px of headroom above the tallest possible bar below the title line (y + 16) plus room for its label
-    out = [title(x, y + 16, "Daily tokens, last 14 days")]
+    out = [title(x, y + 16, "Daily tokens, 14 days")]
     for k in range(int(top // step) + 1):   # tick label centred on its gridline; gridlines solid, 1px, 15%: unlike the dashed average
         yt = base - HM * k * step / top
         out.append(text(x + Y_MARGIN - 4, round(yt + 5.5, 1), y_tick(k * step), 16, "#CFCFCF", "end", extra=f' class="ytick" data-tick="{k * step}"'))
@@ -643,48 +646,141 @@ def sec_stack(d, x, y, w, css=None):
     return out, 30 + max(1, -(-len(tools) // per)) * 44 - 8
 
 
-ROWS = [  # (panel id, width or None for the remainder, section function)
-    [("tokens", COL_A + COL_B + PG, sec_tokens), ("models", None, sec_models)],
-    [("daily", COL_A, sec_daily), ("tod", COL_B, sec_tod), ("weekday", None, sec_weekday)],
-    [("activity", COL_A + COL_B + PG, sec_activity), ("langs", None, sec_langs)],
-    [("stack", COL_A + COL_B + PG, sec_stack), ("streak", None, sec_streak)],
-]
+# ---- backdrop: the Lung Moth behind the data. Wings frame the two columns, the body runs down the centre gutter as a
+# rolled joint (pale paper, tan crutch at the tip), lit at the head with an ember; smoke curls up into the title band.
 
-def p_grid(d, y0, css):
-    """Rows of bordered panels; panels in a row share a height; a row is skipped when it has no content."""
-    out, y, total_w = [], y0, W - 2 * MG
-    for row in ROWS:
-        widths = [w for _, w, _ in row]
-        rest = total_w - PG * (len(row) - 1) - sum(w for w in widths if w)
-        widths = [w if w else rest for w in widths]
+GUT = 60        # centre gutter: the moth's body shows through here, uncovered
+TOP = 196       # title band height: antennae, head, ember and smoke above the first panels
+MOTH_Y = 22     # top of the moth (antenna tips) on the card
+EMBER_HOT, EMBER_CORE, ASH = "#F6B26B", "#FFE2B8", "#5E5850"
+
+
+def backdrop_uri():
+    p = ROOT / "data" / "moth-backdrop.webp"
+    return "data:image/webp;base64," + base64.b64encode(p.read_bytes()).decode("ascii") if p.exists() else ""
+
+
+def wordmark(x, baseline, size, name):
+    """The name from real glyph outlines (data/title-glyphs.json), natural spacing; plain display text if a glyph is missing."""
+    gl = read("title-glyphs.json")
+    if not all(c in gl["glyphs"] for c in name):
+        return disp(x, baseline, name, fit(name, 36, 300))   # no outlines for these characters: plain text, kept under the hero
+    k, pen, parts, ink_l = size / gl["upem"], 0.0, [], None
+    for ch in name:
+        g = gl["glyphs"][ch]
+        ink_l = g["bbox"][0] * k if ink_l is None else ink_l
+        parts.append(f'<path d="{g["d"]}" transform="translate({x - ink_l + pen:.2f} {baseline:.2f}) scale({k:.5f} {-k:.5f})"/>')
+        pen += g["adv"] * k
+    return f'<g id="wordmark" role="img" aria-label="{escape(name)}" fill="{INK}">' + "".join(parts) + "</g>"
+
+
+def smoke(hx, hy):
+    """Three thin wisps rising from the lit end, staggered so one is always drifting."""
+    wisps = [f"M{hx:.1f} {hy - 6:.1f} c-7 -12 9 -22 0 -34 s-12 -20 2 -34 s11 -16 -3 -28 s-10 -12 4 -22",
+             f"M{hx + 1:.1f} {hy - 7:.1f} c9 -11 -5 -23 6 -35 s12 -18 -1 -32 s-10 -14 6 -24",
+             f"M{hx - 1:.1f} {hy - 7:.1f} c-6 -10 5 -18 -5 -28 s-10 -16 3 -28 s9 -12 -3 -20"]
+    return "".join(f'<path class="wisp w{i}" d="{w}" fill="none" stroke="{INK}" stroke-width="{2.1 - i * 0.3:.2f}" '
+                   f'stroke-linecap="round" filter="url(#soft)"/>' for i, w in enumerate(wisps))
+
+
+def ember(hx, hy):
+    """The lit end on the moth's head: soft glow, an ash rim, a glowing cherry with a hot core, two rising sparks."""
+    return (f'<circle class="glow" cx="{hx:.2f}" cy="{hy:.2f}" r="28" fill="url(#glow)"/>'
+            f'<ellipse cx="{hx:.2f}" cy="{hy + 1:.2f}" rx="8.6" ry="4.2" fill="{ASH}"/>'
+            f'<ellipse class="cherry" cx="{hx:.2f}" cy="{hy - 0.6:.2f}" rx="7" ry="3.7" fill="url(#cherry)"/>'
+            f'<ellipse cx="{hx:.2f}" cy="{hy - 1:.2f}" rx="2.6" ry="1.4" fill="{EMBER_CORE}"/>'
+            f'<circle class="spark s0" cx="{hx + 3:.2f}" cy="{hy - 4:.2f}" r="1.1" fill="{EMBER_HOT}"/>'
+            f'<circle class="spark s1" cx="{hx - 2:.2f}" cy="{hy - 4:.2f}" r=".9" fill="{EMBER_HOT}"/>')
+
+
+def p_backdrop(d, height, css):
+    """Moth image, a dark wash that keeps every panel on quiet ground, the lit end, smoke, then the title band text."""
+    geo, uri = read("moth-backdrop.json", {}), backdrop_uri()
+    out = []
+    hx, hy = W / 2, MOTH_Y + 140
+    if uri and geo:
+        mx = W / 2 - geo["head"][0]
+        hy = MOTH_Y + geo["head"][1] + 4   # sits on the head's fur, not above it
+        out.append(f'<image class="moth" href="{uri}" x="{mx:.2f}" y="{MOTH_Y}" width="{geo["width"]}" height="{geo["height"]}"/>')
+    out.append(f'<rect width="{W}" height="{height}" rx="16" fill="url(#wash)"/>')   # darkens the outer edges and the bottom
+    out += [smoke(hx, hy), ember(hx, hy)]
+    name, outline = clip(d["prof"]["name"].upper(), 12), f' stroke="{BG}" stroke-width="5" paint-order="stroke" stroke-linejoin="round"'
+    out.append(wordmark(MG + 4, 84, 56, name if all(c.isalnum() for c in name) else clip(d["prof"]["name"], 12)))
+    if d["prof"].get("tagline"):
+        out.append(text(MG + 4, 118, d["prof"]["tagline"], 18, SEC, extra=outline))
+    if d["prof"].get("work"):
+        out.append(text(W - MG - 4, 84, d["prof"]["work"], 18, SEC, "end", extra=outline))
+    css.append(
+        ".glow{transform-box:fill-box;transform-origin:50% 50%;animation:glow 12s ease-in-out infinite}"
+        "@keyframes glow{0%,100%{opacity:.6;transform:scale(.9)}33%,50%{opacity:1;transform:scale(1.1)}}"
+        ".cherry{animation:cherry 2.4s ease-in-out infinite alternate}@keyframes cherry{0%{opacity:.82}100%{opacity:1}}"
+        ".wisp{stroke-dasharray:46 140;opacity:0;animation:rise 7s linear infinite}.w1{animation-delay:-2.3s}.w2{animation-delay:-4.7s}"
+        "@keyframes rise{0%{stroke-dashoffset:46;opacity:0}15%{opacity:.85}100%{stroke-dashoffset:-140;opacity:0}}"
+        ".spark{opacity:0;animation:spark 5s ease-out infinite}.s1{animation-delay:-2.5s}"
+        "@keyframes spark{0%{opacity:0;transform:translate(0,0)}10%{opacity:1}100%{opacity:0;transform:translate(6px,-40px)}}")
+    defs = (f'<radialGradient id="glow"><stop offset="0" stop-color="{EMBER_HOT}" stop-opacity=".6"/>'
+            f'<stop offset=".45" stop-color="{EMBER}" stop-opacity=".2"/><stop offset="1" stop-color="{EMBER}" stop-opacity="0"/></radialGradient>'
+            f'<radialGradient id="cherry" cx=".5" cy=".4"><stop offset="0" stop-color="{EMBER_CORE}"/><stop offset=".5" stop-color="{EMBER_HOT}"/>'
+            f'<stop offset="1" stop-color="{EMBER}"/></radialGradient>'
+            '<filter id="soft" x="-50%" y="-20%" width="200%" height="140%"><feGaussianBlur stdDeviation=".9"/></filter>'
+            f'<radialGradient id="wash" cx=".5" cy=".38" r=".72"><stop offset=".45" stop-color="{BG}" stop-opacity="0"/>'
+            f'<stop offset="1" stop-color="{BG}" stop-opacity=".8"/></radialGradient>')
+    return [grp("backdrop", out)], defs
+
+
+# ---- two columns either side of the gutter: AI usage on the left wing, GitHub work on the right
+
+LEFT = [("tokens", "sec_tokens"), ("models", "sec_models"), ("daily", "sec_daily"), (("tod", "sec_tod"), ("weekday", "sec_weekday"))]
+RIGHT = [("activity", "sec_activity"), ("langs", "sec_langs"), ("streak", "sec_streak"), ("stack", "sec_stack")]
+
+
+def column(d, items, x, w, y0, css):
+    """Stack panels top-down; a tuple of tuples is a row of side-by-side panels sharing one height. Empty rows are skipped."""
+    rows, y = [], y0
+    for it in items:
+        cells = it if isinstance(it[0], tuple) else (it,)
+        cw = (w - PG * (len(cells) - 1)) / len(cells)
         built = []
-        x = MG
-        for (name, _, fn), w in zip(row, widths):
-            parts, h = fn(d, x + PAD, y + PAD, w - 2 * PAD, [] if fn is sec_tokens else css)
-            built.append((name, x, w, parts, h, fn))
-            x += w + PG
+        for i, (name, fn) in enumerate(cells):
+            f = globals()[fn]
+            parts, h = f(d, x + i * (cw + PG) + PAD, y + PAD, cw - 2 * PAD, [])   # measuring pass
+            built.append([name, x + i * (cw + PG), cw, parts, h, f])
         if not any(b_[4] for b_ in built):
             continue
-        rh = max(b_[4] for b_ in built) + 2 * PAD
-        for name, px, w, parts, h, fn in built:
-            if fn is sec_tokens:                     # second pass: centre its content in the final card height (keyframes added once)
-                parts, h = fn(d, px + PAD, y + PAD, w - 2 * PAD, css, rh - 2 * PAD)
-            if h:
-                out.append(panel(name, px, y, w, rh, parts))
-        y += rh + PG
-    return out, y - PG
+        rows.append([y, max(b_[4] for b_ in built) + 2 * PAD, built])
+        y = rows[-1][0] + rows[-1][1] + PG
+    return rows, y - PG
+
+
+def p_columns(d, css):
+    cw = (W - 2 * MG - GUT) / 2
+    cols = [column(d, LEFT, MG, cw, TOP, css), column(d, RIGHT, MG + cw + GUT, cw, TOP, css)]
+    bottom = max(b_ for _, b_ in cols)
+    out = []
+    for rows, b_ in cols:
+        for i, row in enumerate(rows):          # the shorter column shares the difference evenly: both end on one line
+            row[0] += (bottom - b_) * i / len(rows)
+            row[1] += (bottom - b_) / len(rows)
+        for y, rh, built in rows:
+            for name, px, w, _, h, f in built:
+                if h:                           # drawing pass at the final position; tokens centres itself in the final height
+                    args = (css, rh - 2 * PAD) if f is sec_tokens else (css,)
+                    out.append(panel(name, px, y, w, rh, f(d, px + PAD, y + PAD, w - 2 * PAD, *args)[0]))
+    return out, bottom
 
 
 def build(d):
     # secondary numbers never exceed half the hero, even when a long token total shrinks the hero
-    d = {**d, "num_total": max(16, round(fit(n(d["tokens"]["total"]), HERO, COL_A + COL_B + PG - 2 * PAD) * 0.67)),
-         "num_streak": max(16, round(fit(n(d["tokens"]["total"]), HERO, COL_A + COL_B + PG - 2 * PAD) * 0.6))}
+    cw = (W - 2 * MG - GUT) / 2 - 2 * PAD
+    hero = fit(n(d["tokens"]["total"]), HERO, cw)
+    d = {**d, "num_total": max(16, round(hero * 0.67)), "num_streak": max(16, round(hero * 0.6))}
     css = []
-    grid, bottom = p_grid(d, MG, css)
-    parts = grid
-    foot = bottom + 22
-    parts.append(grp("footer", [text(MG + 2, foot, f"Updated {et_label(d['now'])}", 16, SEC)]))
-    height = foot + 12
+    cols, bottom = p_columns(d, css)
+    height = round(bottom + MG)
+    back, defs = p_backdrop(d, height, css)
+    stamp = grp("footer", [text(W - MG - 4, 118, f"Updated {et_label(d['now'])}", 16, SEC, "end",
+                                extra=f' stroke="{BG}" stroke-width="5" paint-order="stroke" stroke-linejoin="round"')])
+    parts = back + [stamp] + cols
     dfont, nfont = font_b64("display-font.b64"), font_b64("note-font.b64")
     static = (
         (f"@font-face{{font-family:PneuMono;font-weight:800;src:url(data:font/woff2;base64,{dfont}) format('woff2')}}" if dfont else "")
@@ -692,11 +788,12 @@ def build(d):
         + "@keyframes breath-bar{0%,100%{transform:scaleY(1)}50%{transform:scaleY(1.04)}}"
         ".bar{transform-box:fill-box;transform-origin:50% 100%;animation:breath-bar 6s ease-in-out infinite}"
         ".sweep{animation:sweep 2.4s ease-in-out infinite}"
-        "@media (prefers-reduced-motion:reduce){.bar{animation:none}.glow,.bright,.dotw,.sweep{display:none}.dots{display:inline}.base{opacity:.7}}")
-    desc = (f"{d['prof']['name']} GitHub profile card: {len(d['tools'])} tools, {n(d['total'])} contributions, "
+        "@media (prefers-reduced-motion:reduce){.bar,.glow,.cherry{animation:none}.sweep,.spark{display:none}"
+        ".wisp{animation:none;opacity:.4;stroke-dasharray:none}}")
+    desc = (f"{d['prof']['name']} GitHub profile card: a lung-winged moth behind {len(d['tools'])} tools, {n(d['total'])} contributions, "
             f"{d['cur']} day streak, {n(d['tokens']['total'])} tokens.")
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{height}" viewBox="0 0 {W} {height}" role="img" aria-label="{escape(desc)}">'
-            f'<title>{escape(desc)}</title><style>{static}{"".join(css)}</style><defs></defs>'
+            f'<title>{escape(desc)}</title><style>{static}{"".join(css)}</style><defs>{defs}</defs>'
             f'<rect width="{W}" height="{height}" rx="16" fill="{BG}"/>' + "".join(parts) + "</svg>\n")
 
 
